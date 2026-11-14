@@ -115,6 +115,47 @@ describe('buildMessages 组装顺序', () => {
     })
     expect(messages[1].content ?? '').not.toContain('【重写要求】')
   })
+
+  it('user：续写时给出已写好的部分与续写要求，接在本回合大纲之后', () => {
+    const messages = buildMessages({
+      agentMd: '',
+      cast: [],
+      perspective: '第三人称限知',
+      memory: '',
+      history: [],
+      outline: '有人敲门。',
+      continueFrom: '门轴发出一声干涩的呻吟。',
+    })
+    const user = messages[1].content ?? ''
+    const order = [
+      '【本回合大纲】',
+      '有人敲门。',
+      '【已写好的部分】',
+      '门轴发出一声干涩的呻吟。',
+      '【续写要求】',
+      '不要重复已经写过的句子',
+    ]
+    const positions = order.map((part) => user.indexOf(part))
+    expect(positions.every((position) => position >= 0)).toBe(true)
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions)
+    // 续写与重新生成是两条路，不该同时出现重写要求段。
+    expect(user).not.toContain('【重写要求】')
+  })
+
+  it('没有已写好的部分时不出现续写段', () => {
+    const messages = buildMessages({
+      agentMd: '',
+      cast: [],
+      perspective: '第三人称限知',
+      memory: '',
+      history: [],
+      outline: '有人敲门。',
+      continueFrom: '   ',
+    })
+    const user = messages[1].content ?? ''
+    expect(user).not.toContain('【已写好的部分】')
+    expect(user).not.toContain('【续写要求】')
+  })
   it('没有 agentMd 时 system 直接从演员表开始', () => {
     const messages = buildMessages({
       agentMd: '',
@@ -221,6 +262,46 @@ describe('resolveAgentMd 优先级', () => {
   it('两个都不存在时返回空串', () => {
     const { workspace, dir } = tempDirs()
     expect(resolveAgentMd(dir, 'any-model', workspace)).toBe('')
+    cleanup(workspace, dir)
+  })
+
+  it('工作区有 <model>.md 时注入它，不再叠加工作区 AGENTS.md', () => {
+    const { workspace, dir } = tempDirs()
+    writeFileSync(path.join(workspace, 'AGENTS.md'), '工作区默认规则', 'utf8')
+    writeFileSync(path.join(workspace, 'gemini-4-argon.md'), 'Gemini 专属规则', 'utf8')
+    expect(resolveAgentMd(dir, 'gemini-4-argon', workspace)).toBe('Gemini 专属规则')
+    // 换一个没有专属文件的模型，回退默认规则。
+    expect(resolveAgentMd(dir, 'deepseek-chat', workspace)).toBe('工作区默认规则')
+    cleanup(workspace, dir)
+  })
+
+  it('工作区模型文件为空时回退 AGENTS.md', () => {
+    const { workspace, dir } = tempDirs()
+    writeFileSync(path.join(workspace, 'AGENTS.md'), '工作区默认规则', 'utf8')
+    writeFileSync(path.join(workspace, 'gemini-4-argon.md'), '   \n', 'utf8')
+    expect(resolveAgentMd(dir, 'gemini-4-argon', workspace)).toBe('工作区默认规则')
+    cleanup(workspace, dir)
+  })
+
+  it('工作区模型文件与 AGENTS.md 同名匹配忽略大小写', () => {
+    const { workspace, dir } = tempDirs()
+    writeFileSync(path.join(workspace, 'Gemini-4-Argon.md'), 'Gemini 专属规则', 'utf8')
+    expect(resolveAgentMd(dir, 'gemini-4-argon', workspace)).toBe('Gemini 专属规则')
+    cleanup(workspace, dir)
+  })
+
+  it('模型名含路径分隔符时按清洗后的文件名读取', () => {
+    const { workspace, dir } = tempDirs()
+    writeFileSync(path.join(workspace, 'vendor-gemini.md'), '清洗后的专属规则', 'utf8')
+    expect(resolveAgentMd(dir, 'vendor/gemini', workspace)).toBe('清洗后的专属规则')
+    cleanup(workspace, dir)
+  })
+
+  it('工作区模型规则在前，本场 AGENT.md 追加在后', () => {
+    const { workspace, dir } = tempDirs()
+    writeFileSync(path.join(workspace, 'gemini-4-argon.md'), '工作区模型规则', 'utf8')
+    writeFileSync(path.join(dir, 'AGENT.md'), '本场规则', 'utf8')
+    expect(resolveAgentMd(dir, 'gemini-4-argon', workspace)).toBe('工作区模型规则\n\n本场规则')
     cleanup(workspace, dir)
   })
 })

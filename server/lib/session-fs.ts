@@ -222,6 +222,35 @@ export function withNextOptions(
 }
 
 /**
+ * 续写：把某一回合的情节换成「原先的半截 + 这次新写的」全文。
+ * 写完就清掉中断标记，旧选项随旧结尾作废；这次续写又被中断时用 interrupted 再标上。
+ * 决策见 docs/adr/0009-continue-interrupted-turn.md。
+ */
+export function withContinuedNarrative(
+  messages: MessageRecord[],
+  turn: number,
+  text: string,
+  options: { interrupted?: boolean; at?: string } = {},
+): { messages: MessageRecord[]; found: boolean } {
+  let found = false
+  const at = options.at ?? new Date().toISOString()
+  const next = messages.map((message) => {
+    if (message.role !== 'narrative' || message.turn !== turn) return message
+    found = true
+    const updated: Extract<MessageRecord, { role: 'narrative' }> = {
+      ...message,
+      text,
+      at,
+      nextOptions: undefined,
+    }
+    delete updated.interrupted
+    if (options.interrupted) updated.interrupted = true
+    return updated
+  })
+  return { messages: next, found }
+}
+
+/**
  * 最后一条非 system 记录所属的回合，删除与重新生成的判定都以它为准。
  * 生成失败时不占回合号，于是大纲的回合号会比 `meta.turn - 1` 多出一格，
  * 这条「失败后只留下大纲」的回合同样算最后一回合，可以重新生成或删除。
@@ -262,6 +291,19 @@ export function editNarrativeFile(dir: string, turn: number, text: string): bool
 /** 写回某一回合的后续选项；该回合没有落盘情节时返回 false。 */
 export function saveNextOptions(dir: string, turn: number, options: string[]): boolean {
   const { messages, found } = withNextOptions(readMessages(dir), turn, options)
+  if (!found) return false
+  writeMessages(dir, messages)
+  return true
+}
+
+/** 续写落盘：把半截与新写的拼回一条完整情节；该回合没有情节记录时返回 false。 */
+export function continueNarrativeFile(
+  dir: string,
+  turn: number,
+  text: string,
+  options: { interrupted?: boolean } = {},
+): boolean {
+  const { messages, found } = withContinuedNarrative(readMessages(dir), turn, text, options)
   if (!found) return false
   writeMessages(dir, messages)
   return true

@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import {
   addSessionCast,
   applyStatusTemplate,
+  continueInterruptedTurn as continueTurnApi,
   createSession,
   createTemplate,
   deleteCharacter,
@@ -118,6 +119,11 @@ interface AppState {
   retry: () => Promise<void>
   /** 用同一大纲重写最后一回合；旧稿被覆盖。返回是否真的写成了新稿。 */
   regenerate: (instruction?: string) => Promise<boolean>
+  /**
+   * 从被打断的那半截接着写。返回是否写成了完整正文：
+   * 又被打断或失败时为 false，界面要留着「接着写」入口。
+   */
+  continueTurn: () => Promise<boolean>
   /** 单独为最后一回合再想一批后续选项；idea 是导演想去的方向，空串表示不限定。 */
   refreshOptions: (turn: number, idea?: string) => Promise<void>
   editNarrative: (turn: number, text: string) => Promise<{ memoryStale: boolean }>
@@ -477,6 +483,48 @@ export const useApp = create<AppState>((set, get) => ({
 
     return get().messages.some(
       (message) => message.role === 'narrative' && message.turn === lastTurn && !message.interrupted,
+    )
+  },
+
+  /**
+   * 从被打断的那半截接着写；不新开回合，服务端把新增与旧半截拼成一条完整情节。
+   * 返回是否写成了完整正文：又被打断或失败时为 false，界面留着「接着写」再试。
+   */
+  continueTurn: async () => {
+    const workspace = get().currentWorkspace
+    const id = get().currentId
+    const last = lastTurnOf(get().messages)
+    if (!workspace || !id || get().streaming || !last) return false
+    const turn = last.turn
+    const abort = new AbortController()
+    set({
+      streaming: true,
+      streamText: '',
+      abort,
+      error: null,
+      retryInput: null,
+    })
+
+    const apply = (event: TurnEvent) => {
+      if (event.type === 'turn_start') set({ streamText: '' })
+      else if (event.type === 'delta') set({ streamText: get().streamText + event.text })
+      else if (event.type === 'status_update') set({ status: event.status })
+      else if (event.type === 'error') set({ error: event.message })
+    }
+
+    try {
+      await continueTurnApi(workspace, id, apply, abort.signal)
+    } catch (e) {
+      if (!abort.signal.aborted) set({ error: messageOf(e) })
+    } finally {
+      set({ streaming: false, abort: null })
+      await get().loadSession(id)
+      const sessions = get().currentWorkspace ? await listSessions(get().currentWorkspace!) : []
+      set({ sessions })
+    }
+
+    return get().messages.some(
+      (message) => message.role === 'narrative' && message.turn === turn && !message.interrupted,
     )
   },
 

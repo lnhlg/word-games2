@@ -1,4 +1,11 @@
-import { appendMessage, readMeta, saveNextOptions, writeMeta, type SessionMeta } from './session-fs'
+import {
+  appendMessage,
+  continueNarrativeFile,
+  readMeta,
+  saveNextOptions,
+  writeMeta,
+  type SessionMeta,
+} from './session-fs'
 import { buildMessages } from './prompt'
 import type { CharacterCard } from './character-card'
 import { getLlmRunner } from './llm'
@@ -35,6 +42,11 @@ export interface RunTurnArgs {
   turn?: number
   /** 失败重试时复用已落盘的导演消息，不再追加一条。 */
   reuseOutline?: boolean
+  /**
+   * 续写：这一回合已经落盘的半截正文。给定时模型只写接下来的部分，
+   * 落盘时与它拼回全文；不追加导演消息（配合 reuseOutline）。
+   */
+  continueFrom?: string
   /** 重新生成时导演提的重写要求；写进 prompt 并落进这一回合的情节记录。 */
   instruction?: string
   /** 本回合实际使用的模型与供应商凭据；缺省用 meta.model 与 .env。 */
@@ -68,6 +80,30 @@ function isAborted(error: unknown, signal?: AbortSignal): boolean {
 }
 
 /**
+ * 情节落盘。普通回合追加一条新记录；续写（给了 prefix）则把旧半截换成
+ * 「旧半截 + 这次新写的」一条记录——同一回合不能有两条 narrative。
+ */
+function persistNarrative(
+  dir: string,
+  turn: number,
+  text: string,
+  options: { prefix?: string; interrupted?: boolean; instruction?: string },
+): void {
+  if (options.prefix !== undefined) {
+    continueNarrativeFile(dir, turn, text, { interrupted: options.interrupted === true })
+    return
+  }
+  appendMessage(dir, {
+    role: 'narrative',
+    turn,
+    at: now(),
+    text,
+    ...(options.interrupted ? { interrupted: true } : {}),
+    ...(options.instruction ? { instruction: options.instruction } : {}),
+  })
+}
+
+/**
  * 一个回合：一条导演大纲 → 一次模型调用 → 一段小说正文。
  * 不调用任何工具，也不写 state。
  */
@@ -77,6 +113,9 @@ export async function runTurn(args: RunTurnArgs): Promise<void> {
   const model = args.model ?? meta.model
   /** 只在导演真的写了要求时落盘；空串不写，免得记录里多一个没用的字段。 */
   const instruction = args.instruction?.trim() || undefined
+  /** 续写模式：已落盘的半截正文会在落盘时拼回这条记录。 */
+  const continuation = args.continueFrom !== undefined
+  const prefix = args.continueFrom ?? ''
 
   await args.emit({ type: 'turn_start', turn })
   if (!args.reuseOutline) {
@@ -91,6 +130,7 @@ export async function runTurn(args: RunTurnArgs): Promise<void> {
     memory: memoryBlock(args.memories),
     history: args.history,
     outline: args.outline,
+    continueFrom: args.continueFrom,
     instruction: args.instruction,
   })
 
@@ -115,15 +155,12 @@ export async function runTurn(args: RunTurnArgs): Promise<void> {
       if (chunk.type === 'done') break
     }
   } catch (error) {
-    // 已收到的半截情节先落盘，并标明这是中断的回合。
+    // 已收到的半截情节先落盘，并标明这是中断的回合；续写时接在旧半截后面。
     if (narrative) {
-      appendMessage(dir, {
-        role: 'narrative',
-        turn,
-        at: now(),
-        text: narrative,
+      persistNarrative(dir, turn, prefix + narrative, {
+        prefix: args.continueFrom,
         interrupted: true,
-        ...(instruction ? { instruction } : {}),
+        instruction,
       })
     }
 
@@ -142,16 +179,21 @@ export async function runTurn(args: RunTurnArgs): Promise<void> {
   }
 
   if (!narrative) {
+    if (continuation) {
+      // 续写没拿到新内容：原半截原样留着，直接再试一次。
+      const message = '模型这次没有接着写，直接再试一次。'
+      appendMessage(dir, { role: 'system', at: now(), kind: 'error', text: message })
+      await safeEmit(args, { type: 'error', message })
+      return
+    }
     narrative = '（模型没有给出情节。请重试，或检查模型配置。）'
     await args.emit({ type: 'delta', text: narrative })
   }
 
-  appendMessage(dir, {
-    role: 'narrative',
-    turn,
-    at: now(),
-    text: narrative,
-    ...(instruction ? { instruction } : {}),
+  const fullText = prefix + narrative
+  persistNarrative(dir, turn, fullText, {
+    prefix: args.continueFrom,
+    instruction,
   })
 
   const nextMeta: SessionMeta = { ...meta, turn: turn + 1, updatedAt: now() }
@@ -162,7 +204,7 @@ export async function runTurn(args: RunTurnArgs): Promise<void> {
   // 正文写完后一次轻量调用：三条下一步的候选 + 角色状态更新。
   // 失败或为空都不影响本回合；状态解析坏了只是不更新状态。
   const extras = await generateTurnExtras({
-    recent: narrative,
+    recent: fullText,
     statusLines: statusLinesOf(args.statusByName ?? {}),
     model,
     baseUrl: args.provider?.baseUrl,

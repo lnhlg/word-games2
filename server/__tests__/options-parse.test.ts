@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseOptions } from '../lib/options'
+import { looksLikeRefusal, parseOptions } from '../lib/options'
 
 describe('parseOptions：模型输出格式的容错', () => {
   it('标准 JSON', () => {
@@ -46,5 +46,24 @@ describe('parseOptions：模型输出格式的容错', () => {
 
   it('空输出', () => {
     expect(parseOptions('')).toEqual([])
+  })
+})
+
+describe('looksLikeRefusal：区分拒绝与格式跑偏', () => {
+  it('中文拒绝', () => {
+    expect(looksLikeRefusal('我无法协助完成这个请求。')).toBe(true)
+    expect(looksLikeRefusal('抱歉，我不能协助续写这类内容。')).toBe(true)
+    expect(looksLikeRefusal('无法生成你要求的选项。')).toBe(true)
+  })
+
+  it('英文拒绝', () => {
+    expect(looksLikeRefusal("I can't help with that request.")).toBe(true)
+    expect(looksLikeRefusal("I'm unable to assist with this.")).toBe(true)
+  })
+
+  it('普通失败与正常选项不算拒绝', () => {
+    expect(looksLikeRefusal('抱歉，我这边出错了。')).toBe(false)
+    expect(looksLikeRefusal('好的，我想想接下来可以怎么演：')).toBe(false)
+    expect(looksLikeRefusal('{"options":["追出去"]}')).toBe(false)
   })
 })

@@ -649,9 +649,9 @@ app.post('/:id/turns/:turn/options', async (c) => {
   }
 
   const { statusByName } = castContext(workspace, dir, meta)
-  let options: string[]
+  let result: Awaited<ReturnType<typeof generateNextOptions>>
   try {
-    options = await generateNextOptions({
+    result = await generateNextOptions({
       outline: director?.text ?? '',
       passage: narrative.text,
       statusLines: statusLinesOf(statusByName),
@@ -668,9 +668,111 @@ app.post('/:id/turns/:turn/options', async (c) => {
     return c.json({ error: message }, 502)
   }
 
+  if (result.refusal) {
+    console.warn(`[options] ${id} 回合 ${turn} 模型拒绝生成选项`)
+    return c.json(
+      { error: '模型拒绝为这段内容生成选项。可以换一个模型，或自己写下一条大纲。' },
+      422,
+    )
+  }
+
+  const options = result.options
   if (!options.length) return c.json({ error: '模型这次没给出选项，再试一次' }, 502)
   if (!saveNextOptions(dir, turn, options)) return c.json({ error: '这一回合还没有情节' }, 404)
   return c.json({ options, messages: readMessages(dir) })
+})
+
+/**
+ * 从被打断的那半截接着写：只接受最后一回合，且这一回合标着 interrupted。
+ * 续写不新开回合，写完把旧半截与新增拼成一条完整情节，并照常生成选项、更新状态。
+ * 决策见 docs/adr/0009-continue-interrupted-turn.md。
+ */
+app.post('/:id/turns/continue', async (c) => {
+  const workspace = workspaceOf(c)
+  if (!workspace) return c.json({ error: 'workspace required' }, 400)
+  const id = c.req.param('id')
+  const dir = sessionDir(workspace, id)
+  if (!existsSync(path.join(dir, 'session.json'))) return c.json({ error: 'session not found' }, 404)
+
+  const meta = readMeta(dir)
+  const messages = readMessages(dir)
+  const last = lastTurnOf(messages)
+  if (!last) return c.json({ error: '还没有可以接着写的回合' }, 400)
+  const turn = last.turn
+
+  const narrative = messages.find(
+    (message): message is Extract<MessageRecord, { role: 'narrative' }> =>
+      message.role === 'narrative' && message.turn === turn,
+  )
+  if (!narrative) {
+    return c.json({ error: '这一回合还没有落盘的正文，用「重新生成」写一遍' }, 400)
+  }
+  if (narrative.interrupted !== true) {
+    return c.json({ error: '这一回合已经写完了，不需要接着写' }, 400)
+  }
+
+  const director = [...messages]
+    .reverse()
+    .find(
+      (message): message is Extract<MessageRecord, { role: 'director' }> =>
+        message.role === 'director' && message.turn === turn,
+    )
+  if (!director) return c.json({ error: '找不到这一回合的大纲，无法接着写' }, 404)
+
+  const memories = readMemories(dir)
+  let selection: ReturnType<typeof resolveSelection>
+  try {
+    selection = resolveSelection(meta)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return c.json({ error: message }, 500)
+  }
+  const history = historyBefore(messages, turn, rememberedUntil(memories))
+  const cast = loadCards(workspace, meta.cast ?? [])
+  const agentMd = resolveAgentMd(dir, selection.model, workspace)
+  const { nameToId, statusByName } = castContext(workspace, dir, meta)
+
+  // 这一回合的状态要按写完后的全文重算：先丢掉半截可能留下的记录。
+  clearTurnStatus(dir, turn)
+
+  return streamSSE(c, async (stream) => {
+    const abort = new AbortController()
+    stream.onAbort(() => abort.abort())
+
+    const started = Date.now()
+    try {
+      await runTurn({
+        dir,
+        meta,
+        agentMd,
+        cast,
+        statusByName,
+        nameToId,
+        memories,
+        history,
+        outline: director.text,
+        turn,
+        reuseOutline: true,
+        continueFrom: narrative.text,
+        model: selection.model,
+        provider: selection.provider
+          ? { baseUrl: selection.provider.baseUrl, apiKey: selection.provider.apiKey }
+          : null,
+        reasoningEffort: selection.effort,
+        reasoningParam: selection.reasoningParam,
+        supportsReasoning: selection.supportsReasoning,
+        signal: abort.signal,
+        emit: (event) => stream.writeSSE({ data: JSON.stringify(event) }),
+      })
+      console.log(`[turn] ${id} 回合 ${turn + 1} 续写完成，用时 ${Date.now() - started}ms`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      console.error(`[turn] ${id} 回合 ${turn + 1} 续写失败：${message}`)
+      if (!abort.signal.aborted) {
+        await stream.writeSSE({ data: JSON.stringify({ type: 'error', message }) })
+      }
+    }
+  })
 })
 
 /** 用同一大纲重写最后一回合；覆盖旧稿，不留版本。 */

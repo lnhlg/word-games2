@@ -114,6 +114,43 @@ describe('POST /turns：假 LLM 驱动', () => {
     expect(system).toContain('工作区默认规则：全文用短句。')
   })
 
+  it('切到某个模型时注入工作区 <模型名>.md，没有才回退 AGENTS.md', async () => {
+    // 供应商配置里要有这个模型，否则解析会回退到默认模型。
+    writeFileSync(
+      process.env.PROVIDERS_FILE!,
+      JSON.stringify({
+        version: 1,
+        providers: [
+          {
+            id: 'test',
+            name: '测试供应商',
+            baseUrl: 'http://127.0.0.1:1/v1',
+            apiKey: '',
+            models: [{ name: 'gemini-4-argon', efforts: [] }],
+          },
+        ],
+        default: { providerId: 'test', model: 'gemini-4-argon', effort: null },
+      }),
+      'utf8',
+    )
+    const patched = await app.request(`/api/sessions/${sessionId}${q(root)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-4-argon', providerId: 'test' }),
+    })
+    expect(patched.status).toBe(200)
+    writeFileSync(path.join(root, 'AGENTS.md'), '工作区默认规则', 'utf8')
+    writeFileSync(path.join(root, 'gemini-4-argon.md'), 'Gemini 专属规则', 'utf8')
+
+    const seen: LlmParams[] = []
+    setLlmRunner(fakeLlm([{ text: '门开了。' }], seen))
+    await (await postTurn('有人敲门。')).text()
+
+    const system = seen[0]?.messages.find((message) => message.role === 'system')?.content ?? ''
+    expect(system).toContain('Gemini 专属规则')
+    expect(system).not.toContain('工作区默认规则')
+  })
+
   it('空大纲返回 400', async () => {
     setLlmRunner(fakeLlm([{ text: '不该被调用' }]))
     expect((await postTurn('   ')).status).toBe(400)
@@ -149,5 +186,174 @@ describe('POST /turns：假 LLM 驱动', () => {
       text: '门轴发出一声',
     })
     expect(readMeta(dir).turn).toBe(1)
+  })
+})
+
+describe('POST /turns/continue：接着写被打断的半截', () => {
+  /** 用一次中断把半截正文落进第一回合：回合号前进一格，记录标 interrupted。 */
+  async function leaveHalfWritten(text: string) {
+    const dir = sessionDir(root, sessionId)
+    const meta = readMeta(dir)
+    const controller = new AbortController()
+    setLlmRunner(async function* () {
+      yield { type: 'delta' as const, text }
+      controller.abort()
+      yield { type: 'done' as const }
+    })
+    await runTurn({
+      dir,
+      meta,
+      agentMd: '',
+      cast: [],
+      memories: [],
+      history: [],
+      outline: '有人敲门。',
+      signal: controller.signal,
+      emit: () => {},
+    })
+  }
+
+  function postContinue() {
+    return app.request(`/api/sessions/${sessionId}/turns/continue${q(root)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+  }
+
+  it('只把新增部分推给界面，落盘时与半截拼成一条完整正文', async () => {
+    await leaveHalfWritten('门轴发出一声')
+    setLlmRunner(fakeLlm([{ text: '干涩的呻吟，沈砚抬起头。' }]))
+
+    const res = await postContinue()
+    expect(res.status).toBe(200)
+    const events = parseSse(await res.text())
+    expect(events.map((event) => event.type)).toEqual(['turn_start', 'delta', 'done'])
+    expect(events[0].turn).toBe(0)
+    expect(events[1].text).toBe('干涩的呻吟，沈砚抬起头。')
+    expect(events[2].turn).toBe(1)
+
+    const dir = sessionDir(root, sessionId)
+    const messages = readMessages(dir)
+    const narratives = messages.filter((message) => message.role === 'narrative')
+    expect(narratives).toHaveLength(1)
+    expect(narratives[0]).toMatchObject({
+      turn: 0,
+      text: '门轴发出一声干涩的呻吟，沈砚抬起头。',
+    })
+    expect(narratives[0]).not.toHaveProperty('interrupted')
+    // 续写不新开回合，回合号不变，也不重复写导演大纲。
+    expect(readMeta(dir).turn).toBe(1)
+    expect(messages.filter((message) => message.role === 'director')).toHaveLength(1)
+  })
+
+  it('prompt 带上半截正文与续写要求，不出现重写要求段', async () => {
+    await leaveHalfWritten('门轴发出一声')
+    const seen: LlmParams[] = []
+    setLlmRunner(fakeLlm([{ text: '干涩的呻吟。' }], seen))
+    await (await postContinue()).text()
+
+    const user = seen[0]?.messages.find((message) => message.role === 'user')?.content ?? ''
+    expect(user).toContain('【本回合大纲】')
+    expect(user).toContain('有人敲门。')
+    expect(user).toContain('【已写好的部分】')
+    expect(user).toContain('门轴发出一声')
+    expect(user).toContain('【续写要求】')
+    expect(user).not.toContain('【重写要求】')
+  })
+
+  it('续写写完后照常生成后续选项并落盘', async () => {
+    await leaveHalfWritten('门轴发出一声')
+    setLlmRunner(fakeLlm([{ text: '干涩的呻吟。' }]))
+    setOptionsRunner(async () => ['沈砚推门出去', '门外没有人', '灯灭了'])
+
+    const events = parseSse(await (await postContinue()).text())
+    expect(events.find((event) => event.type === 'next_options')).toMatchObject({
+      turn: 0,
+      options: ['沈砚推门出去', '门外没有人', '灯灭了'],
+    })
+
+    const narratives = readMessages(sessionDir(root, sessionId)).filter(
+      (message) => message.role === 'narrative',
+    )
+    expect(narratives[0]).toMatchObject({ nextOptions: ['沈砚推门出去', '门外没有人', '灯灭了'] })
+  })
+
+  it('已经写完的回合不能接着写，返回 400', async () => {
+    setLlmRunner(fakeLlm([{ text: '门开了。' }]))
+    await (await postTurn('有人敲门。')).text()
+
+    const res = await postContinue()
+    expect(res.status).toBe(400)
+    expect(((await res.json()) as { error: string }).error).toContain('已经写完')
+  })
+
+  it('只留下大纲、没有正文的回合不能接着写，返回 400', async () => {
+    setLlmRunner(fakeLlm([{ fail: '上游 500' }]))
+    await (await postTurn('有人敲门。')).text()
+
+    const res = await postContinue()
+    expect(res.status).toBe(400)
+    expect(((await res.json()) as { error: string }).error).toContain('还没有落盘的正文')
+  })
+
+  it('续写又被中断：新增部分拼进半截，仍可再接着写', async () => {
+    await leaveHalfWritten('门轴发出一声')
+    const dir = sessionDir(root, sessionId)
+    const meta = readMeta(dir)
+    const controller = new AbortController()
+    setLlmRunner(async function* () {
+      yield { type: 'delta' as const, text: '干涩的呻吟，' }
+      controller.abort()
+      yield { type: 'done' as const }
+    })
+
+    await runTurn({
+      dir,
+      meta,
+      agentMd: '',
+      cast: [],
+      memories: [],
+      history: [],
+      outline: '有人敲门。',
+      turn: 0,
+      reuseOutline: true,
+      continueFrom: '门轴发出一声',
+      signal: controller.signal,
+      emit: () => {},
+    })
+
+    const narratives = readMessages(dir).filter((message) => message.role === 'narrative')
+    expect(narratives).toHaveLength(1)
+    expect(narratives[0]).toMatchObject({
+      turn: 0,
+      interrupted: true,
+      text: '门轴发出一声干涩的呻吟，',
+    })
+    expect(readMeta(dir).turn).toBe(1)
+
+    // 还是最后一回合，可以再点一次接着写。
+    setLlmRunner(fakeLlm([{ text: '沈砚抬起头。' }]))
+    const res = await postContinue()
+    expect(res.status).toBe(200)
+    await res.text()
+    const finished = readMessages(dir).filter((message) => message.role === 'narrative')
+    expect(finished[0]).toMatchObject({
+      text: '门轴发出一声干涩的呻吟，沈砚抬起头。',
+    })
+    expect(finished[0]).not.toHaveProperty('interrupted')
+  })
+
+  it('续写没拿到新内容时保留半截，提示再试一次', async () => {
+    await leaveHalfWritten('门轴发出一声')
+    setLlmRunner(fakeLlm([{}]))
+
+    const events = parseSse(await (await postContinue()).text())
+    expect(events.some((event) => event.type === 'error')).toBe(true)
+
+    const narratives = readMessages(sessionDir(root, sessionId)).filter(
+      (message) => message.role === 'narrative',
+    )
+    expect(narratives[0]).toMatchObject({ text: '门轴发出一声', interrupted: true })
   })
 })

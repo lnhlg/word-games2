@@ -274,6 +274,28 @@ export async function regenerateTurn(
   await readSse(res, onEvent)
 }
 
+/**
+ * 从被打断的那半截接着写；只对最后一回合、且该回合标着中断时可用。
+ * 服务端把新增部分与已落盘的半截拼成一条完整情节。
+ */
+export async function continueInterruptedTurn(
+  workspace: string,
+  id: string,
+  onEvent: (event: TurnEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(id)}/turns/continue?workspace=${encodeURIComponent(workspace)}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+      signal,
+    },
+  )
+  await readSse(res, onEvent)
+}
+
 /** 改写某一回合的情节原文。 */
 export async function editTurn(
   workspace: string,

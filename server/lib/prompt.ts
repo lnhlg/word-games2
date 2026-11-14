@@ -41,6 +41,11 @@ export interface PromptInput {
   history: { role: 'director' | 'narrative'; text: string }[]
   /** 本回合的导演大纲。 */
   outline: string
+  /**
+   * 续写：这一回合已经落盘的半截正文。
+   * 给定时要求模型从它末尾接着写，而不是重新开始；与 instruction 互斥。
+   */
+  continueFrom?: string
   /** 重新生成时导演提的重写要求；空表示按原大纲重写，不加这一段。 */
   instruction?: string
 }
@@ -87,9 +92,23 @@ function notesBlock(cast: CharacterCard[]): string {
 }
 
 /**
+ * 续写的两段：先把已写好的半截正文原样给出，再说明从它末尾接着写。
+ * 放在大纲之后、重写要求之前；两者不会同时出现（续写与重新生成是两条路）。
+ */
+function continueBlock(continueFrom?: string): string[] {
+  const written = continueFrom?.trim()
+  if (!written) return []
+  return [
+    `【已写好的部分】\n（这一回合的正文已经写了下面这些，本次只接着往下写。）\n${written}`,
+    `【续写要求】\n从【已写好的部分】的末尾直接接着写下去：不要重复已经写过的句子，不要重新开头，不要复述、总结或改写已写好的内容；不要输出标题或写作说明，只输出接下来的正文，与上面连成一段。`,
+  ]
+}
+
+/**
  * 按 SPEC 组装 messages：
  * system = 剧场契约 → AGENT.md → 演员表 → 视角；
- * user = 更早情节摘要 → 最近情节 → 角色附注 → 本回合大纲 →（重新生成时）重写要求。
+ * user = 更早情节摘要 → 最近情节 → 角色附注 → 本回合大纲
+ *        →（续写时）已写好的部分与续写要求 →（重新生成时）重写要求。
  */
 export function buildMessages(input: PromptInput): ChatMessage[] {
   const system = [
@@ -106,6 +125,7 @@ export function buildMessages(input: PromptInput): ChatMessage[] {
     historyBlock(input.history),
     notesBlock(input.cast),
     `【本回合大纲】\n${input.outline.trim()}`,
+    ...continueBlock(input.continueFrom),
     input.instruction?.trim()
       ? `【重写要求】\n导演对上一稿不满意，按这条要求重写这一回合（大纲不变）：\n${input.instruction.trim()}`
       : '',

@@ -234,4 +234,25 @@ describe('单独生成后续剧情选项', () => {
 
     expect((await postOptions(0)).status).toBe(502)
   })
+
+  it('模型拒绝时返回 422，并且不再重试', async () => {
+    const seen: LlmParams[] = []
+    setLlmRunner(
+      fakeLlm(
+        [
+          { text: '门开了。' },
+          { text: '我无法协助完成这个请求。' },
+        ],
+        seen,
+      ),
+    )
+    await (await postTurn('有人敲门。')).text()
+    setOptionsRunner(null)
+
+    const res = await postOptions(0)
+    expect(res.status).toBe(422)
+    expect(((await res.json()) as { error: string }).error).toContain('拒绝')
+    // 正文一次 + 选项一次；拒绝后不重试。
+    expect(seen).toHaveLength(2)
+  })
 })

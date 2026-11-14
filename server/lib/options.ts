@@ -283,15 +283,51 @@ export interface NextOptionsArgs {
 /** 只读末尾这么长，足够模型接住结尾，又不会把整回合塞进去。 */
 const OPTIONS_PASSAGE_CHARS = 1200
 
+/** 模型拒绝时的常见开头；命中就不再重试，免得白跑一次。 */
+const REFUSAL_MARKERS = [
+  '我无法',
+  '我不能',
+  '无法协助',
+  '不能协助',
+  '无法完成',
+  '无法满足',
+  '无法提供',
+  '无法生成',
+  '无法帮',
+  "i can't",
+  'i cannot',
+  "i'm unable",
+  'i am unable',
+  'unable to assist',
+  "i won't",
+  'i will not',
+]
+
+/**
+ * 模型这次是在拒绝，而不是格式跑偏。
+ * 拒绝文案常按行写，行兜底可能把它误当选项，所以要在解析之前判。
+ */
+export function looksLikeRefusal(text: string): boolean {
+  const head = text.trim().toLowerCase().slice(0, 160)
+  if (!head) return false
+  return REFUSAL_MARKERS.some((marker) => head.includes(marker.toLowerCase()))
+}
+
+export interface NextOptionsResult {
+  options: string[]
+  /** 模型明确拒绝时为它给出的原话（截断）；正常失败为 null。 */
+  refusal: string | null
+}
+
 /**
  * 为最后一回合单独生成三条后续选项。
  * 测试接缝复用 setTurnExtrasRunner / setOptionsRunner（只取其中的 options）。
- * 失败或模型没给出可用结果时返回空数组，由路由决定报错。
+ * 模型拒绝时立刻返回，不再重试；结果为空由路由决定报错。
  */
-export async function generateNextOptions(args: NextOptionsArgs): Promise<string[]> {
+export async function generateNextOptions(args: NextOptionsArgs): Promise<NextOptionsResult> {
   if (override) {
     const result = await override({ recent: args.passage, statusLines: args.statusLines })
-    return result.options
+    return { options: result.options, refusal: null }
   }
 
   const previous = (args.previous ?? []).filter((option) => option.trim())
@@ -338,13 +374,17 @@ export async function generateNextOptions(args: NextOptionsArgs): Promise<string
       console.warn(`[options] 生成选项失败（第 ${attempt + 1} 次）：${message}`)
       continue
     }
+    if (looksLikeRefusal(text)) {
+      console.warn(`[options] 模型拒绝了这次内容（第 ${attempt + 1} 次）：${text.slice(0, 200)}`)
+      return { options: [], refusal: text.trim().slice(0, 400) }
+    }
     const options = parseOptions(text)
-    if (options.length) return options
+    if (options.length) return { options, refusal: null }
     console.warn(
       `[options] 没解析出选项（第 ${attempt + 1} 次），原始输出：${text.slice(0, 400) || '（空）'}`,
     )
   }
-  return []
+  return { options: [], refusal: null }
 }
 
 async function runOptionsModel(args: NextOptionsArgs, messages: ChatMessage[]): Promise<string> {

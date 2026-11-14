@@ -82,6 +82,12 @@ interface NarrativeProps {
   optionsIdea: string
   /** 刚被 AI 改写过多，显示一次「撤销」。 */
   undoable: boolean
+  /** 正在接着写这一回合：把流式收到的新增接在已落盘正文后面。 */
+  continuing: boolean
+  /** 续写时已经收到、还没落盘的新增正文。 */
+  append: string
+  /** 这一回合被打断了，且现在可以接着写。 */
+  canContinue: boolean
   onEditText: (text: string) => void
   onSave: () => void
   onCancel: () => void
@@ -91,6 +97,7 @@ interface NarrativeProps {
   onSubmitOptions: () => void
   onCancelOptions: () => void
   onUndo: () => void
+  onContinue: () => void
 }
 
 function Narrative({
@@ -103,6 +110,9 @@ function Narrative({
   optionsPromptOpen,
   optionsIdea,
   undoable,
+  continuing,
+  append,
+  canContinue,
   onEditText,
   onSave,
   onCancel,
@@ -112,6 +122,7 @@ function Narrative({
   onSubmitOptions,
   onCancelOptions,
   onUndo,
+  onContinue,
 }: NarrativeProps) {
   if (editing) {
     return (
@@ -157,7 +168,7 @@ function Narrative({
 
   return (
     <article className="space-y-1.5" data-narrative-turn={message.turn}>
-      <NarrativeText text={message.text} />
+      <NarrativeText text={message.text + append} caret={Boolean(append)} />
       {message.instruction && (
         <p className="line-clamp-2 text-[11px] text-neutral-400" title={message.instruction}>
           按「{message.instruction}」重写
@@ -183,7 +194,20 @@ function Narrative({
         </p>
       )}
       {message.interrupted && (
-        <p className="text-xs italic text-neutral-400">（写到一半被打断了）</p>
+        <div className="flex items-center gap-2 text-xs italic text-neutral-400">
+          <span>{continuing ? '接着写…' : '（写到一半被打断了）'}</span>
+          {!continuing && canContinue && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onContinue}
+              title="从已经写好的这里接着往下写，不重写前面"
+              className="rounded border border-neutral-300 px-2 py-0.5 text-[11px] not-italic text-neutral-600 hover:bg-neutral-50 disabled:opacity-40"
+            >
+              接着写
+            </button>
+          )}
+        </div>
       )}
       {message.nextOptions && message.nextOptions.length > 0 && (
         <div className="space-y-1.5 pt-1">
@@ -376,6 +400,7 @@ export default function PlayView({ onOpenSettings }: Props) {
     send,
     cancel,
     regenerate,
+    continueTurn,
     refreshOptions,
     editNarrative,
     rewriteSelection,
@@ -420,6 +445,8 @@ export default function PlayView({ onOpenSettings }: Props) {
   const [optionsIdea, setOptionsIdea] = useState('')
   /** 刚被改写的那一回合的替换前全文；只留最近一次，刷新即失效。 */
   const [undo, setUndo] = useState<{ turn: number; text: string } | null>(null)
+  /** 正在接着写的那一回合；null 表示没有在续写。 */
+  const [continueFor, setContinueFor] = useState<number | null>(null)
   const lastInstruction = useRef('')
   const composer = useRef<HTMLTextAreaElement>(null)
   const bottom = useRef<HTMLDivElement>(null)
@@ -432,6 +459,7 @@ export default function PlayView({ onOpenSettings }: Props) {
     setRegenText('')
     setOptionsPromptFor(null)
     setOptionsIdea('')
+    setContinueFor(null)
   }, [meta?.id, meta?.perspective])
 
   useEffect(() => {
@@ -675,6 +703,23 @@ export default function PlayView({ onOpenSettings }: Props) {
     }
   }
 
+  /** 从被打断的那半截接着写；写成后退回正常阅读，又断了就留着入口再试。 */
+  async function handleContinue(turn: number) {
+    if (streaming || continueFor !== null) return
+    setSelectionState(null)
+    setRegenFor(null)
+    setRegenText('')
+    setOptionsPromptFor(null)
+    setOptionsIdea('')
+    setNotice(null)
+    setContinueFor(turn)
+    try {
+      await continueTurn()
+    } finally {
+      setContinueFor(null)
+    }
+  }
+
   function startEdit(turn: number) {
     const narrative = narrativeOf(turn)
     if (!narrative) return
@@ -873,6 +918,9 @@ export default function PlayView({ onOpenSettings }: Props) {
                   optionsPromptOpen={optionsPromptFor === message.turn}
                   optionsIdea={optionsIdea}
                   undoable={undo?.turn === message.turn && !streaming}
+                  continuing={continueFor === message.turn}
+                  append={continueFor === message.turn ? streamText : ''}
+                  canContinue={message.turn === lastTurn && !streaming && !ended}
                   onEditText={setEditText}
                   onSave={() => void saveEdit(message.turn)}
                   onCancel={cancelEdit}
@@ -882,6 +930,7 @@ export default function PlayView({ onOpenSettings }: Props) {
                   onSubmitOptions={() => void submitOptionsPrompt(message.turn)}
                   onCancelOptions={cancelOptionsPrompt}
                   onUndo={() => void undoRewrite()}
+                  onContinue={() => void handleContinue(message.turn)}
                 />
               ) : (
                 <p key={index} className="rounded bg-red-50 px-3 py-2 text-xs text-red-600">
@@ -890,7 +939,7 @@ export default function PlayView({ onOpenSettings }: Props) {
               ),
             )}
 
-            {streaming && (
+            {streaming && continueFor === null && (
               <article>
                 <NarrativeText text={streamText} caret />
               </article>
