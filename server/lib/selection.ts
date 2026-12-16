@@ -72,19 +72,19 @@ export function locateSelection(input: LocateInput): Located | null {
 
   const hits = findAll(textNorm, selectedNorm)
   if (hits.length === 0) return null
-  if (hits.length === 1) return rangeOf(hits[0], selectedNorm.length, map)
+  if (hits.length === 1) {
+    // 唯一命中也要核对前后文：界面上的文本可能已经旧了（比如刚改完还没刷新），
+    // 只凭「这句在原文里只有一处」就替换，会把改写拼到导演没看到的那一处。
+    if (!nearbyMatches(textNorm, hits[0], selectedNorm.length, beforeNorm, afterNorm)) return null
+    return rangeOf(hits[0], selectedNorm.length, map)
+  }
 
   // 同一段文字出现多次：用前后文打分，只有唯一的最高分才算数。
   let best = -1
   let bestHit = -1
   let bestCount = 0
   for (const hit of hits) {
-    const beforeOk =
-      !beforeNorm || textNorm.slice(Math.max(0, hit - beforeNorm.length), hit).endsWith(beforeNorm)
-    const afterEnd = hit + selectedNorm.length
-    const afterOk =
-      !afterNorm || textNorm.slice(afterEnd, afterEnd + afterNorm.length).startsWith(afterNorm)
-    const score = (beforeOk ? 1 : 0) + (afterOk ? 1 : 0)
+    const score = nearbyScore(textNorm, hit, selectedNorm.length, beforeNorm, afterNorm)
     if (score > best) {
       best = score
       bestHit = hit
@@ -97,6 +97,38 @@ export function locateSelection(input: LocateInput): Located | null {
   // 前后文一个字都对不上，说明这几个候选都不是导演选中的那一处。
   if (best <= 0 || bestCount !== 1) return null
   return rangeOf(bestHit, selectedNorm.length, map)
+}
+
+/** 候选项前后文是否与界面给的一致；没给的一侧不算错。 */
+function nearbyMatches(
+  textNorm: string,
+  hit: number,
+  length: number,
+  beforeNorm: string,
+  afterNorm: string,
+): boolean {
+  const beforeOk =
+    !beforeNorm || textNorm.slice(Math.max(0, hit - beforeNorm.length), hit).endsWith(beforeNorm)
+  const afterEnd = hit + length
+  const afterOk =
+    !afterNorm || textNorm.slice(afterEnd, afterEnd + afterNorm.length).startsWith(afterNorm)
+  return beforeOk && afterOk
+}
+
+/** 0~2 分：前文、后文各一分。 */
+function nearbyScore(
+  textNorm: string,
+  hit: number,
+  length: number,
+  beforeNorm: string,
+  afterNorm: string,
+): number {
+  const beforeOk =
+    !beforeNorm || textNorm.slice(Math.max(0, hit - beforeNorm.length), hit).endsWith(beforeNorm)
+  const afterEnd = hit + length
+  const afterOk =
+    !afterNorm || textNorm.slice(afterEnd, afterEnd + afterNorm.length).startsWith(afterNorm)
+  return (beforeOk ? 1 : 0) + (afterOk ? 1 : 0)
 }
 
 function rangeOf(start: number, length: number, map: number[]): Located {

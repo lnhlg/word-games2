@@ -24,12 +24,12 @@ import {
   type SessionMeta,
 } from '../lib/session-fs'
 import { resolveAgentMd } from '../lib/agent-md'
-import { readMemories, rememberedUntil } from '../lib/memory'
+import { memoryBlock, readMemories, rememberedUntil } from '../lib/memory'
 import { loadCards, readCard } from '../lib/card-store'
 import { isEffort, resolveSelection, type Effort } from '../lib/providers'
 import { runTurn } from '../lib/turn'
 import { locateSelection } from '../lib/selection'
-import { generateNextOptions, statusLinesOf } from '../lib/options'
+import { generateNextOptions, presentCastNames, statusLinesOf } from '../lib/options'
 import { generateRewrite, REWRITE_MAX_CHARS } from '../lib/rewrite'
 import {
   clearTurnStatus,
@@ -536,6 +536,10 @@ app.post('/:id/turns/:turn/rewrite', async (c) => {
 
   const located = locateSelection({ text: narrative.text, selected, before, after })
   if (!located) return c.json({ error: '这段原文已经变了，重新选一次' }, 400)
+  // 只记区间与长度，不把正文写进日志；错位时靠它判断命中的是哪一处。
+  console.log(
+    `[rewrite] ${id} 回合 ${turn} 定位 ${located.start}-${located.end}（选中 ${selected.length} 字）`,
+  )
 
   let selection: ReturnType<typeof resolveSelection>
   try {
@@ -648,16 +652,24 @@ app.post('/:id/turns/:turn/options', async (c) => {
     return c.json({ error: message }, 500)
   }
 
-  const { statusByName } = castContext(workspace, dir, meta)
+  const { nameToId, statusByName } = castContext(workspace, dir, meta)
+  // 选项只该演本回合正文里的人：状态表里还留着但这一回合没出场的角色不入选项。
+  const allNames = Object.keys(nameToId)
+  const presentNames = presentCastNames(allNames, narrative.text)
+  const absentNames = allNames.filter((name) => !presentNames.includes(name))
   let result: Awaited<ReturnType<typeof generateNextOptions>>
   try {
     result = await generateNextOptions({
       outline: director?.text ?? '',
       passage: narrative.text,
-      statusLines: statusLinesOf(statusByName),
+      statusLines: statusLinesOf(statusByName, presentNames),
+      presentNames,
+      absentNames,
+      memory: memoryBlock(readMemories(dir)),
       perspective: meta.perspective ?? '第三人称限知',
       previous: narrative.nextOptions,
       idea: idea || undefined,
+      agentMd: resolveAgentMd(dir, selection.model, workspace),
       model: selection.model,
       baseUrl: selection.provider?.baseUrl,
       apiKey: selection.provider?.apiKey,

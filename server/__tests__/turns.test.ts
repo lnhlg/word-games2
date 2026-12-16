@@ -357,3 +357,104 @@ describe('POST /turns/continue：接着写被打断的半截', () => {
     expect(narratives[0]).toMatchObject({ text: '门轴发出一声', interrupted: true })
   })
 })
+
+describe('选项生成也注入工作区规则', () => {
+  /** 把会话切到指定模型：供应商配置里要有它，否则解析会回退默认模型。 */
+  async function useModel(model: string) {
+    writeFileSync(
+      process.env.PROVIDERS_FILE!,
+      JSON.stringify({
+        version: 1,
+        providers: [
+          {
+            id: 'test',
+            name: '测试供应商',
+            baseUrl: 'http://127.0.0.1:1/v1',
+            apiKey: '',
+            models: [{ name: model, efforts: [] }],
+          },
+        ],
+        default: { providerId: 'test', model, effort: null },
+      }),
+      'utf8',
+    )
+    const patched = await app.request(`/api/sessions/${sessionId}${q(root)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, providerId: 'test' }),
+    })
+    expect(patched.status).toBe(200)
+  }
+
+  /** 先把第一回合的正文写出来；extras 被 beforeEach 的选项接缝挡掉，不调 LLM。 */
+  async function writeFirstTurn() {
+    setLlmRunner(fakeLlm([{ text: '门轴发出一声干涩的呻吟。' }]))
+    await (await postTurn('有人敲门。')).text()
+  }
+
+  function postOptions(turn = 0) {
+    return app.request(`/api/sessions/${sessionId}/turns/${turn}/options${q(root)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+  }
+
+  const systemOf = (params: LlmParams | undefined) =>
+    params?.messages.find((message) => message.role === 'system')?.content ?? ''
+
+  it('手动换一批：有模型专属文件时注入它，不注入 AGENTS.md', async () => {
+    await useModel('gemini-4-argon')
+    writeFileSync(path.join(root, 'AGENTS.md'), '工作区默认规则', 'utf8')
+    writeFileSync(path.join(root, 'gemini-4-argon.md'), 'Gemini 专属规则', 'utf8')
+    await writeFirstTurn()
+
+    const seen: LlmParams[] = []
+    setLlmRunner(fakeLlm([{ text: '{"options":["甲","乙","丙"]}' }], seen))
+    setOptionsRunner(null)
+
+    const res = await postOptions(0)
+    expect(res.status).toBe(200)
+
+    const system = systemOf(seen[0])
+    expect(system).toContain('Gemini 专属规则')
+    expect(system).not.toContain('工作区默认规则')
+  })
+
+  it('手动换一批：没有模型专属文件时回退 AGENTS.md', async () => {
+    writeFileSync(path.join(root, 'AGENTS.md'), '工作区默认规则', 'utf8')
+    await writeFirstTurn()
+
+    const seen: LlmParams[] = []
+    setLlmRunner(fakeLlm([{ text: '{"options":["甲","乙","丙"]}' }], seen))
+    setOptionsRunner(null)
+
+    const res = await postOptions(0)
+    expect(res.status).toBe(200)
+    expect(systemOf(seen[0])).toContain('工作区默认规则')
+  })
+
+  it('自动 extras：正文后那次调用也按模型注入规则', async () => {
+    await useModel('gemini-4-argon')
+    writeFileSync(path.join(root, 'AGENTS.md'), '工作区默认规则', 'utf8')
+    writeFileSync(path.join(root, 'gemini-4-argon.md'), 'Gemini 专属规则', 'utf8')
+    setOptionsRunner(null)
+
+    const seen: LlmParams[] = []
+    setLlmRunner(
+      fakeLlm(
+        [
+          { text: '门开了。' },
+          { text: '{"options":["甲","乙","丙"],"status":[]}' },
+        ],
+        seen,
+      ),
+    )
+    await (await postTurn('有人敲门。')).text()
+
+    expect(seen).toHaveLength(2)
+    const extrasSystem = systemOf(seen[1])
+    expect(extrasSystem).toContain('Gemini 专属规则')
+    expect(extrasSystem).not.toContain('工作区默认规则')
+  })
+})

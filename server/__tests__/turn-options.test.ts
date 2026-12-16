@@ -141,7 +141,7 @@ describe('单独生成后续剧情选项', () => {
 
     const firstUser = seen[1]?.messages.find((message) => message.role === 'user')?.content ?? ''
     expect(firstUser).toContain('【最后一回合的大纲】\n有人敲门。')
-    expect(firstUser).toContain('【最后一回合的情节（结尾）】')
+    expect(firstUser).toContain('【最后一回合的情节】')
     expect(firstUser).toContain('门开了。')
     expect(firstUser).not.toContain('【导演的想法】')
     expect(firstUser).not.toContain('【上一批选项')

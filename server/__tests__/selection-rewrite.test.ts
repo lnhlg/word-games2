@@ -94,6 +94,36 @@ describe('locateSelection：把界面选区映射回原文区间', () => {
     })
   })
 
+  it('选区后文混入「已改写 / 撤销」这类界面文字时，仍按前文定位到正确的那一处', () => {
+    const text = '他没有回答。阿箬站在灯下。他没有回答。沈砚开口。'
+    expect(
+      locateSelection({
+        text,
+        selected: '他没有回答。',
+        before: '阿箬站在灯下。',
+        // 界面取 after 时会把这回合下方的「已改写 撤销」也算进来。
+        after: '沈砚开口。已改写撤销',
+      }),
+    ).toEqual({ start: 13, end: 19 })
+  })
+
+  it('唯一命中也要核对前后文：对不上就拒绝，不猜位置', () => {
+    expect(locateSelection({ text: '他笑了。雨停了。', selected: '他笑了。' })).toEqual({
+      start: 0,
+      end: 4,
+    })
+    expect(
+      locateSelection({ text: '他笑了。雨停了。', selected: '他笑了。', after: '雨停了。' }),
+    ).toEqual({ start: 0, end: 4 })
+    // 界面上说前面是「雨停了」，但原文这一处前面并不是——多半是界面已经旧了。
+    expect(
+      locateSelection({ text: '他笑了。雨停了。', selected: '他笑了。', before: '雨停了。' }),
+    ).toBeNull()
+    expect(
+      locateSelection({ text: '他笑了。雨停了。', selected: '他笑了。', after: '早走了。' }),
+    ).toBeNull()
+  })
+
   it('分不出是哪一处就放弃', () => {
     expect(locateSelection({ text: '他笑了。他笑了。', selected: '他笑了。' })).toBeNull()
     expect(locateSelection({ text: '他笑了。', selected: '没说过的话' })).toBeNull()

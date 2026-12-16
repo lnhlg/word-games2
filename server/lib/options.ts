@@ -5,7 +5,7 @@ import type { StatusItem } from './session-fs'
 
 /**
  * 正文写完后的一次轻量调用，同时产出两样东西：
- * 3 条后续剧情选项 + 角色状态更新。
+ * 4 条后续剧情选项 + 角色状态更新（其中至少一条允许跳到后续场景）。
  * 合并的理由与降级策略见 docs/adr/0002-character-status.md。
  */
 export interface TurnExtras {
@@ -27,21 +27,37 @@ export function setOptionsRunner(fn: ((recent: string) => Promise<string[]>) | n
   override = fn ? async ({ recent }) => ({ options: await fn(recent), status: {} }) : null
 }
 
-/** 一场戏之后最多给三条候选。 */
-export const OPTION_COUNT = 3
+/** 一场戏之后最多给四条候选；提示词要求其中至少一条是时间/场景跳跃。 */
+export const OPTION_COUNT = 4
 
 /**
  * 状态行给选项/状态那次调用看：`沈砚：好感度（35）、被怀疑（是）`。
  * 自动 extras 与单独重生成选项共用同一份措辞。
+ *
+ * `present` 给定时只列这些角色——状态表是「本场有状态的人」，不等于
+ * 「此刻在场的人」；不在场的人即使还留在表里，也不该被当成可演的角色。
  */
-export function statusLinesOf(byName: Record<string, StatusValue[]>): string {
+export function statusLinesOf(
+  byName: Record<string, StatusValue[]>,
+  present?: Iterable<string>,
+): string {
+  const allowed = present ? new Set(present) : null
   return Object.entries(byName)
-    .filter(([, values]) => values.length > 0)
+    .filter(([name, values]) => values.length > 0 && (!allowed || allowed.has(name)))
     .map(
       ([name, values]) =>
         `${name}：${values.map((value) => `${value.name}（${value.value || '未定'}）`).join('、')}`,
     )
     .join('\n')
+}
+
+/**
+ * 从本场演员名单里挑出本回合正文写到的人。
+ * 选项只能从这些人的处境往外长；正文没写到的角色，即使状态表里还有条目，
+ * 也不该在选项里凭空出场。
+ */
+export function presentCastNames(names: string[], text: string): string[] {
+  return [...new Set(names)].filter((name) => name.trim() && text.includes(name))
 }
 
 function sliceJson(text: string): string | null {
@@ -199,23 +215,39 @@ export function parseTurnExtras(text: string): TurnExtras {
   return { options, status }
 }
 
-const EXTRAS_PROMPT = `你是这场戏的分场编剧兼场记。读最近一段剧情，做两件事。
+const EXTRAS_PROMPT = `你是这场戏的分场编剧兼场记。读本回合的完整剧情，做两件事。
 
-一、替导演想三条接下来可以怎么演的候选大纲：每条是导演口吻的一句指令，10~30 字，方向彼此不同（冲突升级、新信息、关系变化等），不写正文，不解释。
+一、替导演想四条接下来可以怎么演的候选大纲：每条是导演口吻的一句指令，10~30 字，方向彼此不同（冲突升级、新信息、关系变化等），不写正文，不解释。其中至少一条要把剧情往前跳，但不能把本回合结尾正在进行的动作、对话或赴约直接跳过：如果结尾停在人物正要去做某事、话说到一半或冲突一触即发，这条要先交代那件事的结果（如「当夜私会之后，黄蓉连着两日心神不宁」），再跳到第二天、几天后或别的场景；只有结尾已经落在一个可以暂停的节点，才能直接跳。跳跃这条要在开头点明时间或地点的变化，并交代它从刚才的哪件事、哪个人物长出来，不能与已发生的情节毫无关联。其余三条紧跟本回合的结尾。先分清人物的真实意图与对别人说的托词：台词里说的去向、理由可能是谎言、敷衍或应酬，不要把它当成事实；先从前文的准备动作、内心描写与记忆摘要判断人物真正要去做什么、见谁，选项要推进这件事本身，旁人的怀疑、跟踪、查问只能作为副线或阻碍。只能让【本回合在场角色】里的人出场；【不在场角色】不得出场、说话，也不得由在场角色转述他们的话或编造与他们的互动；要让别人出现，须写明对方此刻主动到场。
 
-二、更新每个角色的状态值（【当前状态】会给出每个人有哪些条目、现在是多少）：
+二、更新在场角色的状态值（【当前状态】会给出每位在场角色有哪些条目、现在是多少）：
 - status 只能改已经列出的条目名；剧情里冒出新的维度时放进 newItems，并给出此刻的取值与一句说明。
 - 值用几个字的短词，不要长句、不要在值里写解释。
 - 每一项变化都要给一句依据，说明剧情里哪一处让它变了；没有依据的不要改。
 - 状态没变就返回空数组，不要为了填满而编造变化。
 
 只输出 JSON：
-{"options":["第一条","第二条","第三条"],"status":[{"character":"角色名","item":"条目名","value":"新值","basis":"一句依据"}],"newItems":[{"character":"角色名","item":"条目名","value":"此刻的取值","note":"这一项看什么","basis":"一句依据"}]}`
+{"options":["第一条","第二条","第三条","第四条"],"status":[{"character":"角色名","item":"条目名","value":"新值","basis":"一句依据"}],"newItems":[{"character":"角色名","item":"条目名","value":"此刻的取值","note":"这一项看什么","basis":"一句依据"}]}`
+
+/**
+ * 选项调用也吃工作区规则（与正文一致，按模型 `<模型名>.md` 优先、AGENTS.md 兜底）。
+ * 规则在前，任务说明与 JSON 格式在后：几千字的规则放在末尾会把格式要求淹没。
+ */
+function systemPrompt(task: string, agentMd: string): string {
+  return [agentMd.trim(), task].filter(Boolean).join('\n\n')
+}
 
 export interface GenerateExtrasArgs {
   recent: string
   /** 每角色一行：`名字：条目（值）、条目（值）`；空串表示这场戏没启用角色状态。 */
   statusLines: string
+  /** 本回合正文写到的人；给定时选项只能从这些人展开。 */
+  presentNames?: string[]
+  /** 本场演员里本回合没写到的角色；给定时不得让他们出场或被转述。 */
+  absentNames?: string[]
+  /** 更早情节摘要；给定时放在最前，帮模型理解前情。 */
+  memory?: string
+  /** 工作区规则（按模型二选一，见 agent-md.ts）；空串表示没有可注入的规则。 */
+  agentMd: string
   model: string
   baseUrl?: string
   apiKey?: string
@@ -225,13 +257,20 @@ export interface GenerateExtrasArgs {
 export async function generateTurnExtras(args: GenerateExtrasArgs): Promise<TurnExtras> {
   if (override) return override({ recent: args.recent, statusLines: args.statusLines })
   const user = [
-    `【最近剧情】\n${args.recent.slice(0, 2400)}`,
+    args.memory ? `【更早情节（摘要）】\n${args.memory}` : '',
+    `【最近剧情】\n${args.recent}`,
+    args.presentNames?.length
+      ? `【本回合在场角色】\n${args.presentNames.join('、')}。只让这些角色出场。`
+      : '',
+    args.absentNames?.length
+      ? `【不在场角色】\n${args.absentNames.join('、')}。不要让他们出场、说话，也不要让在场角色转述他们的话或编造与他们的互动；要让他们出现，须写明对方此刻主动到场。`
+      : '',
     args.statusLines ? `【当前状态】\n${args.statusLines}` : '',
   ]
     .filter(Boolean)
     .join('\n\n')
   const messages: ChatMessage[] = [
-    { role: 'system', content: EXTRAS_PROMPT },
+    { role: 'system', content: systemPrompt(EXTRAS_PROMPT, args.agentMd) },
     { role: 'user', content: user },
   ]
   let text = ''
@@ -251,37 +290,46 @@ export async function generateTurnExtras(args: GenerateExtrasArgs): Promise<Turn
   return parseTurnExtras(text)
 }
 
-// —— 单独重生成后续选项：不写正文、不动状态，只换这一回合末尾的三条候选 ——
+// —— 单独重生成后续选项：不写正文、不动状态，只换这一回合末尾的四条候选 ——
 
-const OPTIONS_PROMPT = `你是这场戏的分场编剧。读最后一回合的大纲、情节与角色此刻的状态，替导演想三条「接下来可以怎么演」的候选大纲。
+const OPTIONS_PROMPT = `你是这场戏的分场编剧。读最后一回合的大纲、情节、本回合在场角色与他们的状态，替导演想四条「接下来可以怎么演」的候选大纲。
 
 要求：
-- 每条是导演口吻的一句指令，10~30 字；必须从这一回合情节的结尾接着往下写，第一条尤其要贴着最后那个动作、那句话或那个悬念走，不要重写已经发生的事。
-- 三条方向彼此不同（冲突升级、新信息、关系变化、视角切换等）；不要写成同一件事的三种说法。
-- 若给出【导演的想法】，三条都朝这个想法展开；但不要违背已经发生的情节，也不要在一条选项里塞进太多转折。
+- 每条是导演口吻的一句指令，10~30 字。其中三条从这一回合情节的结尾接着往下写，第一条尤其要贴着最后那个动作、那句话或那个悬念走，不要重写已经发生的事。
+- 四条里至少一条是跳跃式：跳过紧接着的那一小段，跳到第二天、几天后或别的场景；但不能把这一回合结尾正在进行的动作、对话或赴约直接跳过——若结尾停在动作中途，这条要先交代那件事的结果（如「当夜私会之后，黄蓉连着两日心神不宁」），再跳到后面；这条开头要点明时间或地点的变化（如「两日后，黄蓉在…」），并交代它从刚才的哪件事、哪个人物长出来，不能与已发生的情节毫无关联。看不清结尾是否已落下时，按「先交代结果再跳」处理。
+- 四条方向彼此不同（冲突升级、新信息、关系变化、视角切换、时间跳跃等）；不要写成同一件事的几种说法。
+- 只能让【本回合在场角色】里的人出场；【不在场角色】不得出场、说话，也不得由在场角色转述他们的话或编造与他们的互动；要让别人出现，须写明对方此刻主动到场。
+- 先分清人物的真实意图与对别人说的托词：台词里说的去向、理由可能是谎言、敷衍或应酬，不要把它当成事实；先从前文的准备动作、内心描写与记忆摘要判断人物真正要去做什么、见谁，四条里至少两条要写这件事本身，旁人的怀疑、跟踪、查问只能作为副线或阻碍。
+- 若给出【导演的想法】，四条都朝这个想法展开；但不要违背已经发生的情节，也不要在一条选项里塞进太多转折。
+- 若给出【上一批选项】，四条都要换不同的方向；跳跃那一条也换一个时间点或场景。
 - 不写正文、不解释、不要编号前缀。
-- 只输出 JSON（不要用代码块或反引号包住，不要任何前后说明）：{"options":["第一条","第二条","第三条"]}`
+- 只输出 JSON（不要用代码块或反引号包住，不要任何前后说明）：{"options":["第一条","第二条","第三条","第四条"]}`
 
 export interface NextOptionsArgs {
   /** 最后一回合的导演大纲。 */
   outline: string
-  /** 最后一回合的情节；用结尾一段，保证选项接得上。 */
+  /** 最后一回合的情节全文：动机往往在开头（换衣、收拾、内心独白），只给结尾会把它剪掉。 */
   passage: string
   /** 每角色一行当前状态；空串表示这场戏没启用角色状态。 */
   statusLines: string
+  /** 本回合正文写到的人；给定时选项只能从这些人展开。 */
+  presentNames?: string[]
+  /** 本场演员里本回合没写到的角色；给定时不得让他们出场或被转述。 */
+  absentNames?: string[]
+  /** 更早情节摘要；给定时放在最前，帮模型理解前情。 */
+  memory?: string
   /** 本场的叙述视角。 */
   perspective: string
   /** 这一回合已有的一批选项；重新生成时给模型看，要求换个方向。 */
   previous?: string[]
   /** 导演这次想往哪个方向走；空表示不限定。 */
   idea?: string
+  /** 工作区规则（按模型二选一，见 agent-md.ts）；空串表示没有可注入的规则。 */
+  agentMd: string
   model: string
   baseUrl?: string
   apiKey?: string
 }
-
-/** 只读末尾这么长，足够模型接住结尾，又不会把整回合塞进去。 */
-const OPTIONS_PASSAGE_CHARS = 1200
 
 /** 模型拒绝时的常见开头；命中就不再重试，免得白跑一次。 */
 const REFUSAL_MARKERS = [
@@ -320,7 +368,7 @@ export interface NextOptionsResult {
 }
 
 /**
- * 为最后一回合单独生成三条后续选项。
+ * 为最后一回合单独生成四条后续选项。
  * 测试接缝复用 setTurnExtrasRunner / setOptionsRunner（只取其中的 options）。
  * 模型拒绝时立刻返回，不再重试；结果为空由路由决定报错。
  */
@@ -333,11 +381,18 @@ export async function generateNextOptions(args: NextOptionsArgs): Promise<NextOp
   const previous = (args.previous ?? []).filter((option) => option.trim())
   const idea = args.idea?.trim()
   const user = [
+    args.memory ? `【更早情节（摘要）】\n${args.memory}` : '',
     `【本场视角】\n${args.perspective.trim() || '第三人称限知'}`,
     `【最后一回合的大纲】\n${args.outline.trim() || '（没有记录）'}`,
-    `【最后一回合的情节（结尾）】\n${args.passage.slice(-OPTIONS_PASSAGE_CHARS)}`,
+    `【最后一回合的情节】\n${args.passage}`,
+    args.presentNames?.length
+      ? `【本回合在场角色】\n${args.presentNames.join('、')}。只让这些角色出场。`
+      : '',
+    args.absentNames?.length
+      ? `【不在场角色】\n${args.absentNames.join('、')}。不要让他们出场、说话，也不要让在场角色转述他们的话或编造与他们的互动；要让他们出现，须写明对方此刻主动到场。`
+      : '',
     idea ? `【导演的想法】\n${idea}` : '',
-    args.statusLines ? `【角色此刻的状态】\n${args.statusLines}` : '',
+    args.statusLines ? `【角色此刻的状态（仅在场角色）】\n${args.statusLines}` : '',
     previous.length
       ? `【上一批选项（已经给过导演，这次换不同的方向）】\n${previous
           .map((option, index) => `${index + 1}. ${option}`)
@@ -348,7 +403,7 @@ export async function generateNextOptions(args: NextOptionsArgs): Promise<NextOp
     .join('\n\n')
 
   const messages: ChatMessage[] = [
-    { role: 'system', content: OPTIONS_PROMPT },
+    { role: 'system', content: systemPrompt(OPTIONS_PROMPT, args.agentMd) },
     { role: 'user', content: user },
   ]
 
@@ -363,7 +418,7 @@ export async function generateNextOptions(args: NextOptionsArgs): Promise<NextOp
             {
               role: 'user' as const,
               content:
-                '上一遍没有给出能解析的选项。这次只输出 JSON，不要解释、不要代码块：{"options":["第一条","第二条","第三条"]}',
+                '上一遍没有给出能解析的选项。这次只输出 JSON，不要解释、不要代码块：{"options":["第一条","第二条","第三条","第四条"]}',
             },
           ]
     let text = ''

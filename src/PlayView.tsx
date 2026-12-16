@@ -28,7 +28,10 @@ function NarrativeText({ text, caret = false }: { text: string; caret?: boolean 
   const paragraphs = splitParagraphs(text)
   const blocks = paragraphs.length > 0 ? paragraphs : ['']
   return (
-    <div className="flex flex-col gap-1.5 text-[15px] leading-7 text-neutral-800">
+    <div
+      data-narrative-text
+      className="flex flex-col gap-1.5 text-[15px] leading-7 text-neutral-800"
+    >
       {blocks.map((paragraph, index) => (
         <p key={index} className="whitespace-pre-wrap indent-[2em]">
           {paragraph}
@@ -580,7 +583,7 @@ export default function PlayView({ onOpenSettings }: Props) {
   const narrativeOf = (turn: number) =>
     messages.find((message) => message.role === 'narrative' && message.turn === turn) ?? null
 
-  /** 读当前 DOM 选区：必须完整落在同一段情节里、并且含实际文字。 */
+  /** 读当前 DOM 选区：必须完整落在同一段情节的正文里、并且含实际文字。 */
   function readSelection(): SelectionState | null {
     const active = window.getSelection()
     if (!active || active.isCollapsed || active.rangeCount === 0) return null
@@ -590,6 +593,11 @@ export default function PlayView({ onOpenSettings }: Props) {
     const article = startEl?.closest('[data-narrative-turn]') as HTMLElement | null
     // 跨消息、跨回合的选区不认。
     if (!article || !article.contains(range.endContainer)) return null
+
+    // 选区上下文只从正文算：这一回合里还有「已改写 / 撤销 / 后续选项」这些界面文字，
+    // 混进去会让后端拿到的前后文与原文对不上。
+    const body = article.querySelector('[data-narrative-text]') as HTMLElement | null
+    if (!body || !body.contains(range.startContainer) || !body.contains(range.endContainer)) return null
 
     const text = active.toString()
     if (!/[A-Za-z0-9\u4e00-\u9fff]/.test(text)) return null
@@ -601,8 +609,8 @@ export default function PlayView({ onOpenSettings }: Props) {
     return {
       turn,
       text,
-      before: textBefore(article, range).slice(-40),
-      after: textAfter(article, range).slice(0, 40),
+      before: textBefore(body, range).slice(-40),
+      after: textAfter(body, range).slice(0, 40),
       anchor: {
         top: below ? rect.bottom + 8 : rect.top - 8,
         left: Math.max(120, Math.min(window.innerWidth - 120, rect.left + rect.width / 2)),

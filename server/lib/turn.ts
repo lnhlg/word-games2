@@ -10,7 +10,7 @@ import { buildMessages } from './prompt'
 import type { CharacterCard } from './character-card'
 import { getLlmRunner } from './llm'
 import { memoryBlock, rememberBatch, type MemoryRecord } from './memory'
-import { generateTurnExtras, statusLinesOf } from './options'
+import { generateTurnExtras, presentCastNames, statusLinesOf } from './options'
 import { applyAiStatus, type StatusValue, type StatusView } from './status'
 import type { Effort, ReasoningParam } from './providers'
 
@@ -201,11 +201,20 @@ export async function runTurn(args: RunTurnArgs): Promise<void> {
 
   await args.emit({ type: 'done', turn: nextMeta.turn })
 
-  // 正文写完后一次轻量调用：三条下一步的候选 + 角色状态更新。
+  // 正文写完后一次轻量调用：四条下一步的候选 + 角色状态更新。
   // 失败或为空都不影响本回合；状态解析坏了只是不更新状态。
+  // 只把正文里写到的人算作在场：状态表里还留着、但这回合没出场的角色不进选项。
+  const castNames = Object.keys(args.nameToId ?? {})
+  const allNames = castNames.length ? castNames : cast.map((card) => card.data.name)
+  const presentNames = presentCastNames(allNames, fullText)
+  const absentNames = allNames.filter((name) => !presentNames.includes(name))
   const extras = await generateTurnExtras({
     recent: fullText,
-    statusLines: statusLinesOf(args.statusByName ?? {}),
+    presentNames,
+    absentNames,
+    memory: memoryBlock(args.memories),
+    statusLines: statusLinesOf(args.statusByName ?? {}, presentNames),
+    agentMd: args.agentMd,
     model,
     baseUrl: args.provider?.baseUrl,
     apiKey: args.provider?.apiKey,
