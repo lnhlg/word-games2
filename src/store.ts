@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import {
   addSessionCast,
   applyStatusTemplate,
+  clearSystemErrors as clearSystemErrorsApi,
   continueInterruptedTurn as continueTurnApi,
   createSession,
   createTemplate,
@@ -136,6 +137,8 @@ interface AppState {
     instruction: string,
   ) => Promise<{ rewritten: string; memoryStale: boolean }>
   deleteLastTurn: () => Promise<void>
+  /** 清除消息流里的系统错误提示；at 给定时只清那一条，省略清空全部。 */
+  clearSystemErrors: (at?: string) => Promise<void>
   dismissError: () => void
   rename: (id: string, title: string) => Promise<void>
   setStatus: (id: string, status: SessionMeta['status']) => Promise<void>
@@ -596,6 +599,20 @@ export const useApp = create<AppState>((set, get) => ({
       })
       const sessions = get().currentWorkspace ? await listSessions(get().currentWorkspace!) : []
       set({ sessions })
+    } catch (e) {
+      set({ error: messageOf(e) })
+      throw e
+    }
+  },
+
+  /** 清除消息流里的系统错误提示；at 给定时只清那一条，省略清空全部。 */
+  clearSystemErrors: async (at) => {
+    const workspace = get().currentWorkspace
+    const id = get().currentId
+    if (!workspace || !id || get().streaming) return
+    try {
+      const result = await clearSystemErrorsApi(workspace, id, at)
+      set({ messages: result.messages })
     } catch (e) {
       set({ error: messageOf(e) })
       throw e

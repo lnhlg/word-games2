@@ -191,6 +191,25 @@ export function withoutNarrative(messages: MessageRecord[], turn: number): Messa
   return messages.filter((message) => !(message.role === 'narrative' && message.turn === turn))
 }
 
+/**
+ * 去掉消息流里的系统错误提示；给了 at 只去掉时间戳匹配的那一条（找不到原样返回）。
+ * 清除错误只删 system/error 记录，不碰回合归属，见 docs/adr/0013-clear-system-errors.md。
+ */
+export function withoutSystemErrors(
+  messages: MessageRecord[],
+  at?: string,
+): { messages: MessageRecord[]; removed: number } {
+  const isError = (message: MessageRecord) =>
+    message.role === 'system' && message.kind === 'error'
+  if (at === undefined) {
+    const next = messages.filter((message) => !isError(message))
+    return { messages: next, removed: messages.length - next.length }
+  }
+  const index = messages.findIndex((message) => isError(message) && message.at === at)
+  if (index < 0) return { messages, removed: 0 }
+  return { messages: messages.filter((_, i) => i !== index), removed: 1 }
+}
+
 /** 把某一回合的情节换成新文本，标记已编辑，并作废该回合的选项。 */
 export function withEditedNarrative(
   messages: MessageRecord[],

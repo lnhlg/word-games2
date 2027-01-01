@@ -361,6 +361,21 @@ export async function deleteTurn(  workspace: string,
   )
 }
 
+/** 清除消息流里的系统错误提示；带 at 只清那一条，省略就清空全部。 */
+export async function clearSystemErrors(
+  workspace: string,
+  id: string,
+  at?: string,
+): Promise<{ removed: number; messages: MessageRecord[] }> {
+  const query = `workspace=${encodeURIComponent(workspace)}${
+    at === undefined ? '' : `&at=${encodeURIComponent(at)}`
+  }`
+  return request<{ ok: boolean; removed: number; messages: MessageRecord[] }>(
+    `/api/sessions/${encodeURIComponent(id)}/errors?${query}`,
+    { method: 'DELETE' },
+  )
+}
+
 // —— 角色状态 ——
 
 /** 整份替换状态模板（导演在面板里增删条目后用）。 */

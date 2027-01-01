@@ -17,6 +17,7 @@ import {
   saveNextOptions,
   sessionDir,
   withoutNarrative,
+  withoutSystemErrors,
   withoutTurn,
   writeMessages,
   writeMeta,
@@ -468,6 +469,23 @@ app.delete('/:id/turns/:turn', (c) => {
   }
   writeMeta(dir, nextMeta)
   return c.json({ meta: nextMeta, messages: readMessages(dir), status: statusView(dir, nextMeta) })
+})
+
+/** 清除消息流里的系统错误提示；带 at 只清那一条，省略就清空全部。 */
+app.delete('/:id/errors', (c) => {
+  const workspace = workspaceOf(c)
+  if (!workspace) return c.json({ error: 'workspace required' }, 400)
+  const dir = sessionDir(workspace, c.req.param('id'))
+  if (!existsSync(path.join(dir, 'session.json'))) return c.json({ error: 'session not found' }, 404)
+
+  const at = c.req.query('at')
+  const messages = readMessages(dir)
+  const result = withoutSystemErrors(messages, at)
+  if (at !== undefined && result.removed === 0) {
+    return c.json({ error: '这条错误已经不存在了' }, 404)
+  }
+  if (result.removed > 0) writeMessages(dir, result.messages)
+  return c.json({ ok: true, removed: result.removed, messages: result.messages })
 })
 
 /** 改写某一回合的情节原文；已压进摘要的回合会带 memoryStale 提示。 */

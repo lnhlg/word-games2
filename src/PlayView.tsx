@@ -408,6 +408,7 @@ export default function PlayView({ onOpenSettings }: Props) {
     editNarrative,
     rewriteSelection,
     deleteLastTurn,
+    clearSystemErrors,
     setPerspective,
     setStatus,
     setSelection,
@@ -450,6 +451,8 @@ export default function PlayView({ onOpenSettings }: Props) {
   const [undo, setUndo] = useState<{ turn: number; text: string } | null>(null)
   /** 正在接着写的那一回合；null 表示没有在续写。 */
   const [continueFor, setContinueFor] = useState<number | null>(null)
+  /** 正在清除消息流里的错误提示（单条或全部）。 */
+  const [clearingErrors, setClearingErrors] = useState(false)
   const lastInstruction = useRef('')
   const composer = useRef<HTMLTextAreaElement>(null)
   const bottom = useRef<HTMLDivElement>(null)
@@ -496,6 +499,11 @@ export default function PlayView({ onOpenSettings }: Props) {
   const cast = meta.cast ?? []
   const summaryOf = (id: string) => cards.find((card) => card.id === id) ?? null
   const noProvider = settings !== null && settings.providers.length === 0
+  const errorCount = messages.filter(
+    (message) => message.role === 'system' && message.kind === 'error',
+  ).length
+  const mutationBusy =
+    streaming || editBusy || rewriting || regenBusy || optionsFor !== null || clearingErrors
 
   async function submit() {
     const text = draft.trim()
@@ -773,6 +781,19 @@ export default function PlayView({ onOpenSettings }: Props) {
     }
   }
 
+  /** 清除消息流里的系统错误提示；at 省略表示清空全部。 */
+  async function handleClearErrors(at?: string) {
+    if (clearingErrors || streaming) return
+    setClearingErrors(true)
+    try {
+      await clearSystemErrors(at)
+    } catch {
+      // 错误已经写进 store.error
+    } finally {
+      setClearingErrors(false)
+    }
+  }
+
   /** 把卡库里的一张卡加进本场演员表；加完给一句提示，说明从下一回合起生效。 */
   async function addCastCard(cardId: string) {
     if (addingCast) return
@@ -840,6 +861,18 @@ export default function PlayView({ onOpenSettings }: Props) {
               {ended && ' · 已落笔'}
             </p>
           </div>
+
+          {errorCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleClearErrors()}
+              disabled={mutationBusy}
+              title={`清除消息流里的 ${errorCount} 条错误提示`}
+              className="shrink-0 rounded px-1.5 py-1 text-[11px] text-red-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
+            >
+              清除错误 ({errorCount})
+            </button>
+          )}
 
           <label className="flex shrink-0 items-center gap-1 text-[11px] text-neutral-400">
             视角
@@ -941,9 +974,22 @@ export default function PlayView({ onOpenSettings }: Props) {
                   onContinue={() => void handleContinue(message.turn)}
                 />
               ) : (
-                <p key={index} className="rounded bg-red-50 px-3 py-2 text-xs text-red-600">
-                  {message.text}
-                </p>
+                <div
+                  key={index}
+                  className="flex items-start justify-between gap-3 rounded bg-red-50 px-3 py-2 text-xs text-red-600"
+                >
+                  <p className="min-w-0 flex-1 whitespace-pre-wrap break-words">{message.text}</p>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearErrors(message.at)}
+                    disabled={mutationBusy}
+                    title="清除这条错误"
+                    aria-label="清除这条错误"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-red-400 hover:bg-red-100 hover:text-red-700 disabled:opacity-40"
+                  >
+                    ×
+                  </button>
+                </div>
               ),
             )}
 
